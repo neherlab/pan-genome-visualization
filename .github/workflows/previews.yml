@@ -1,0 +1,132 @@
+# Previews of the app: each push to a branch other than master deploys the sites commit-<sha> and branch-<branch>, and
+# each pull request from a branch of this repository the site pr-<number>, such as https://pr-55.previews.pangenome.org.
+name: "Previews"
+
+on:
+  push:
+    branches-ignore:
+      - "master"
+  pull_request:
+
+permissions: {}
+
+# One preview deploy per branch or pull request at a time; a running deploy always finishes.
+concurrency:
+  group: "previews-${{ github.ref }}"
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: "bash -euo pipefail {0}"
+
+jobs:
+  previews:
+    name: "Build and deploy the previews"
+    # Runs of pull requests from forks get no token for the preview role.
+    if: "github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository"
+    runs-on: "ubuntu-24.04"
+    timeout-minutes: 30
+    permissions:
+      contents: "read"
+      id-token: "write"
+    steps:
+      - name: "Check the deploy settings"
+        env:
+          PANGENOME_PREVIEWS_AWS_ROLE_ARN: "${{ secrets.PANGENOME_PREVIEWS_AWS_ROLE_ARN }}"
+          PANGENOME_PREVIEWS_AWS_REGION: "${{ secrets.PANGENOME_PREVIEWS_AWS_REGION }}"
+          PANGENOME_PREVIEWS_AWS_S3_BUCKET: "${{ secrets.PANGENOME_PREVIEWS_AWS_S3_BUCKET }}"
+          PANGENOME_PREVIEWS_AWS_CLOUDFRONT_DISTRIBUTION_ID: "${{ secrets.PANGENOME_PREVIEWS_AWS_CLOUDFRONT_DISTRIBUTION_ID }}"
+        run: |
+          missing=0
+          for name in PANGENOME_PREVIEWS_AWS_ROLE_ARN PANGENOME_PREVIEWS_AWS_REGION PANGENOME_PREVIEWS_AWS_S3_BUCKET \
+            PANGENOME_PREVIEWS_AWS_CLOUDFRONT_DISTRIBUTION_ID; do
+            if [[ -z "${!name}" ]]; then
+              echo "::error::the repository secret ${name} is not set"
+              missing=1
+            fi
+          done
+          exit "${missing}"
+
+      # One preview role writes every site of the host, so each site name must be one DNS label: a name with a dot or
+      # a slash would write into the folder of another site.
+      - name: "Name the preview sites"
+        id: "sites"
+        env:
+          EVENT: "${{ github.event_name }}"
+          NUMBER: "${{ github.event.pull_request.number }}"
+          BRANCH: "${{ github.ref_name }}"
+        run: |
+          if [[ "${EVENT}" == "pull_request" ]]; then
+            sites=("pr-${NUMBER}")
+          else
+            slug="$(tr '[:upper:]' '[:lower:]' <<<"${BRANCH}" | sed -E 's/[^a-z0-9]+/-/g; s/^-+//' | cut -c1-56 | sed -E 's/-+$//')"
+            sites=("commit-${GITHUB_SHA::7}" "branch-${slug}")
+          fi
+          for site in "${sites[@]}"; do
+            if [[ ! "${site}" =~ ^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$ ]]; then
+              echo "::error::the preview site name ${site} is not a DNS label"
+              exit 1
+            fi
+          done
+          echo "sites=${sites[*]}" >>"${GITHUB_OUTPUT}"
+
+      - name: "Check out"
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: "Install tools"
+        uses: jdx/mise-action@f5be966e4a917d54244728e6a5fdcd1d93a35e6c # v5.2.6
+        with:
+          version: "2026.10.17"
+
+      - name: "Install dependencies"
+        run: "bun install --frozen-lockfile"
+
+      - name: "Build"
+        env:
+          VITE_DATA_URL: "https://data.pangenome.org"
+        run: "just build"
+
+      # The group starts waiting jobs in no fixed order, so a job whose commit is no longer the head of its branch or
+      # pull request ends here without a write, and an older build never replaces a newer one.
+      - name: "Check that the commit is the head"
+        id: "head"
+        env:
+          EVENT: "${{ github.event_name }}"
+          NUMBER: "${{ github.event.pull_request.number }}"
+          PR_HEAD: "${{ github.event.pull_request.head.sha }}"
+        run: |
+          if [[ "${EVENT}" == "pull_request" ]]; then
+            ref="refs/pull/${NUMBER}/head" expected="${PR_HEAD}"
+          else
+            ref="refs/heads/${GITHUB_REF_NAME}" expected="${GITHUB_SHA}"
+          fi
+          head="$(git ls-remote "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}.git" "${ref}" | cut -f1)"
+          if [[ "${head}" == "${expected}" ]]; then
+            echo "current=true" >>"${GITHUB_OUTPUT}"
+          else
+            echo "::notice::${ref} is at ${head}, not at ${expected}: no deploy"
+            echo "current=false" >>"${GITHUB_OUTPUT}"
+          fi
+
+      - name: "Get AWS credentials"
+        if: "steps.head.outputs.current == 'true'"
+        uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd # v6.3.0
+        with:
+          role-to-assume: "${{ secrets.PANGENOME_PREVIEWS_AWS_ROLE_ARN }}"
+          aws-region: "${{ secrets.PANGENOME_PREVIEWS_AWS_REGION }}"
+          mask-aws-account-id: true
+
+      # Each site goes to its own folder, and the clear of /<site>/* clears that site alone.
+      - name: "Publish the previews"
+        if: "steps.head.outputs.current == 'true'"
+        env:
+          SITES: "${{ steps.sites.outputs.sites }}"
+          AWS_S3_BUCKET: "${{ secrets.PANGENOME_PREVIEWS_AWS_S3_BUCKET }}"
+          AWS_CLOUDFRONT_DISTRIBUTION_ID: "${{ secrets.PANGENOME_PREVIEWS_AWS_CLOUDFRONT_DISTRIBUTION_ID }}"
+        run: |
+          for site in ${SITES}; do
+            AWS_S3_PREFIX="previews.pangenome.org/${site}/" just publish --clear "/${site}/*"
+            echo "https://${site}.previews.pangenome.org" >>"${GITHUB_STEP_SUMMARY}"
+          done

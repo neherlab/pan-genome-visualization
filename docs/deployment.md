@@ -9,69 +9,61 @@ The app reads its data host from `VITE_DATA_URL` at build time and finds the rel
 
 ## App publish
 
-`just publish` (`packages/app/scripts/publish.ts`) uploads the build of `packages/app/dist/` to the app bucket:
+`just publish` (`packages/app/scripts/publish.ts`) uploads the build of `packages/app/dist/` to the app bucket, then clears the CDN cache of the site. Each file belongs to one class of the caching contract, by `cacheClass` in `packages/local-server/src/app-site.ts`, which the local app host also follows:
 
-1. the static folder `static-<build id>/` of the build, whose file names carry content hashes, with `Cache-Control: public, max-age=31536000, immutable`
-2. the other files: `images/` and `fonts/` with `public, max-age=86400`
-3. the pages `index.html` and `404.html` with `public, max-age=0, must-revalidate`
+| Class     | Files                                                                                   | `Cache-Control`                                         |
+| --------- | --------------------------------------------------------------------------------------- | ------------------------------------------------------- |
+| versioned | the static folder `static-<build id>/`, whose name and file names carry hashes          | `public, max-age=31536000, immutable`                   |
+| stable    | every other file: the pages `index.html` and `404.html`, `images/`, `fonts/`, top files | `public, max-age=0, must-revalidate, s-maxage=31536000` |
 
-Each step starts after the step before it has finished, so a page never refers to a file that is not stored yet. The `Cache-Control` of each file comes from `appCacheControl` in `packages/local-server/src/app-site.ts`, which the local app host also sends. The content type of each file is the one that Bun gives its extension, as the local app host sends it.
+Browsers keep a versioned file for a year and ask for a stable file on each use; the CDN keeps both until a clear, and removes `s-maxage` from its answers to viewers. The publish runs in this order, each step after the step before it has finished, so a page never refers to a file that is not stored yet:
+
+1. the static folder, each file only where its key is missing (`If-None-Match: *`): an existing key holds the same bytes, because the folder name is a hash of the build inputs
+2. the other stable files
+3. the pages
+4. the clear of `--clear` (default `/*`) on the distribution, and a wait until the clear has completed; a failed clear fails the publish
 
 - **No compressed copies**: each file is stored once, uncompressed. CloudFront compresses files of 1,000 to 10,000,000 bytes of the text, script, style, SVG, and font types on its own ([Serve compressed files](https://docs.aws.amazon.com/AmazonCloudFront/latest/DeveloperGuide/ServingCompressedFiles.html)); the build has no larger file of these types
-- **Earlier builds stay**: the script deletes no object, so a page that a browser or the CDN still holds keeps loading its own static folder
-- **No cache clear**: the pages revalidate on every request, so a publish needs no invalidation, and the preview role, which may not create one, publishes the same way
-- **Refusals**: the script stops when `dist/` has no `index.html`, or when `AWS_S3_PREFIX` starts with `/` or does not end with `/`
+- **Earlier builds stay**: the script deletes no object, so a page that a browser still holds keeps loading its own static folder
+- **Refusals**: the script stops when `dist/` has no `index.html`, when `AWS_S3_PREFIX` starts with `/` or does not end with `/`, or when `--clear` does not start with `/`
 
 Environment:
 
-| Variable        | Value                                                                           |
-| --------------- | ------------------------------------------------------------------------------- |
-| `AWS_S3_BUCKET` | the app bucket                                                                  |
-| `AWS_S3_PREFIX` | the key prefix of the host, such as `pangenome.org/`; empty for the bucket root |
-| `AWS_REGION`    | `eu-central-1`; with the credentials of the AWS SDK's default chain             |
+| Variable                         | Value                                                                           |
+| -------------------------------- | ------------------------------------------------------------------------------- |
+| `AWS_S3_BUCKET`                  | the app bucket                                                                  |
+| `AWS_S3_PREFIX`                  | the key prefix of the site, such as `pangenome.org/`; empty for the bucket root |
+| `AWS_CLOUDFRONT_DISTRIBUTION_ID` | the distribution that serves the site                                           |
+| `AWS_REGION`                     | the region of the bucket; with the credentials of the AWS SDK's default chain   |
 
-`just publish --dry-run` prints each write to stdout (key, size, content type, `Cache-Control`), in upload order, and sends no request, so it needs no credentials:
+`just publish --dry-run` prints each write to stdout (key, size, content type, `Cache-Control`, `if-absent` or `always`), in upload order, then the clear, and sends no request, so it needs no credentials:
 
 ```bash
 VITE_DATA_URL=https://data.pangenome.org dev/docker/run just build
-AWS_S3_BUCKET=<app bucket> AWS_S3_PREFIX=pangenome.org/ dev/docker/run just publish --dry-run
+AWS_S3_BUCKET=<app bucket> AWS_S3_PREFIX=pangenome.org/ AWS_CLOUDFRONT_DISTRIBUTION_ID=<distribution> dev/docker/run just publish --dry-run
 ```
 
-## CI job `publish`
+## Workflows
 
-The job `publish` of `.github/workflows/ci.yml` runs after the job `check` on every push to `release` and `master`:
+Each deploy job gets the credentials of its deploy role with its OIDC token (`id-token: write`) through `aws-actions/configure-aws-credentials`; the repository holds no AWS keys. Each job checks its repository secrets before the build, and before its first write that its commit is still the head of its branch or pull request, because a concurrency group starts waiting jobs in no fixed order; one deploy per group runs at a time and always finishes.
 
-- **Target**: `release` publishes the site `pangenome.org` with the role, bucket, and prefix of the variables `*_RELEASE`; `master` publishes its preview with the variables `*_MASTER`. A missing variable fails the job
-- **Build**: `VITE_DATA_URL=https://data.pangenome.org`, and on `release` also `VITE_PLAUSIBLE_DOMAIN=pangenome.org`, which adds the analytics tag
-- **Credentials**: `aws-actions/configure-aws-credentials` assumes the deploy role of the branch with the job's OIDC token (`id-token: write`) in `eu-central-1`; the repository has no AWS keys
-- **Order**: each branch has one concurrency group without cancellation, so a running publish always finishes and two publishes never overlap. GitHub starts the waiting jobs of a group in no fixed order, and a newer waiting job replaces an older one, so the first step compares the job's commit with the current head of its branch and ends the job without a write when they differ. An older build therefore never replaces the pages of a newer one
+- **`ci.yml`**: `just check` on every push and pull request
+- **`deploy.yml`**: each push to `master` runs `just check`, builds with `VITE_DATA_URL=https://data.pangenome.org` and `VITE_PLAUSIBLE_DOMAIN=pangenome.org`, publishes to `pangenome.org/`, and clears `/*`
+- **`previews.yml`**: each push to another branch publishes the sites `commit-<first 7 digits of the SHA>` and `branch-<branch name in lowercase, with each run of other characters than a-z and 0-9 as one ->`, and each pull request from a branch of this repository the site `pr-<number>`, at `https://<site>.previews.pangenome.org`; each site goes to `previews.pangenome.org/<site>/` and clears only `/<site>/*`. The previews read the production data and carry no analytics
 
-## Repository settings
+## Repository secrets
 
-A repository administrator makes these settings on GitHub; no workflow changes them:
+A repository administrator sets these secrets (Settings, Secrets and variables, Actions) from the infrastructure of the hosts; no workflow changes them:
 
-1. **Immutable OIDC subject claims**: turn on the immutable subject claims in the OIDC settings of GitHub Actions of the repository or the organization, before the trust policies of the deploy roles are written. The deploy roles of the site module trust subjects with the immutable owner and repository ids, such as `repo:neherlab@<owner id>/pan-genome-visualization@<repository id>:ref:refs/heads/release`
-2. **Repository variables** (Settings, Secrets and variables, Actions, Variables), from the outputs `deploy_role_arns` and `site_bucket` of the infrastructure roots `tofu/org-pangenome/site` (`release`) and `tofu/click-neherlab/site` (`master`):
+| Secret                                              | Value                                          |
+| --------------------------------------------------- | ---------------------------------------------- |
+| `PANGENOME_SITE_AWS_ROLE_ARN`                       | the ARN of the deploy role of `pangenome.org`  |
+| `PANGENOME_SITE_AWS_REGION`                         | the region of the app bucket                   |
+| `PANGENOME_SITE_AWS_S3_BUCKET`                      | the app bucket                                 |
+| `PANGENOME_SITE_AWS_CLOUDFRONT_DISTRIBUTION_ID`     | the distribution of `pangenome.org`            |
+| `PANGENOME_PREVIEWS_AWS_ROLE_ARN`                   | the ARN of the deploy role of the previews     |
+| `PANGENOME_PREVIEWS_AWS_REGION`                     | the region of the preview bucket               |
+| `PANGENOME_PREVIEWS_AWS_S3_BUCKET`                  | the preview bucket                             |
+| `PANGENOME_PREVIEWS_AWS_CLOUDFRONT_DISTRIBUTION_ID` | the distribution of `*.previews.pangenome.org` |
 
-   | Variable                | Value                                                                |
-   | ----------------------- | -------------------------------------------------------------------- |
-   | `AWS_ROLE_ARN_RELEASE`  | the ARN of the deploy role `release` of `tofu/org-pangenome/site`    |
-   | `AWS_S3_BUCKET_RELEASE` | the site bucket of `tofu/org-pangenome/site`                         |
-   | `AWS_S3_PREFIX_RELEASE` | `pangenome.org/`                                                     |
-   | `AWS_ROLE_ARN_MASTER`   | the ARN of the deploy role of `master` of `tofu/click-neherlab/site` |
-   | `AWS_S3_BUCKET_MASTER`  | the site bucket of `tofu/click-neherlab/site`                        |
-   | `AWS_S3_PREFIX_MASTER`  | the folder of the preview host of `master`, with a trailing `/`      |
-
-3. **Old secrets**: after the first good publish of both branches, delete the secrets `RELEASE_*` and `MASTER_*` of the earlier deployment
-
-## Switch to the new hosts
-
-The switch of `pangenome.org` to the new distribution goes in this order:
-
-1. The infrastructure maintainer applies the data bucket root, then the site root with the host `data.pangenome.org`, records its `distribution_domain_name` in `site.json`, applies the zone root, which then creates the record of `data.pangenome.org`, and applies the preview host settings of `tofu/click-neherlab/site`
-2. The data repository publishes the first release: the upload, the checks of [Publication of a release](data-format.md#publication-of-a-release), then the one write that creates `releases.json`. Then `just verify-data` passes with `PANX_DATA=https://data.pangenome.org`
-3. The job `publish` publishes the preview of `master`; the browser checks of [development.md](development.md#after-a-deployment) run there
-4. The job `publish` publishes `release` to `pangenome.org/`; it is checked at `https://next.pangenome.org`
-5. The infrastructure moves the host `pangenome.org` to the new distribution by its move plan
-
-The old distributions, the host `data.master.pangenome.org`, and the old buckets stay unchanged until the infrastructure maintainer retires them.
+The deploy roles trust the immutable OIDC subject claims of the repository (Settings, Actions, OIDC), such as `repo:neherlab@<owner id>/pan-genome-visualization@<repository id>:ref:refs/heads/master`, so the jobs use no GitHub environment.

@@ -1,0 +1,96 @@
+# Production deploy of the app: each push to master builds the app with the data of https://data.pangenome.org,
+# uploads it to https://pangenome.org, and clears the CDN cache of the site.
+name: "Deploy"
+
+on:
+  push:
+    branches:
+      - "master"
+
+permissions: {}
+
+# One deploy at a time; a running deploy always finishes.
+concurrency:
+  group: "deploy"
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: "bash -euo pipefail {0}"
+
+jobs:
+  deploy:
+    name: "Build and deploy the app"
+    runs-on: "ubuntu-24.04"
+    timeout-minutes: 30
+    permissions:
+      contents: "read"
+      id-token: "write"
+    steps:
+      - name: "Check the deploy settings"
+        env:
+          PANGENOME_SITE_AWS_ROLE_ARN: "${{ secrets.PANGENOME_SITE_AWS_ROLE_ARN }}"
+          PANGENOME_SITE_AWS_REGION: "${{ secrets.PANGENOME_SITE_AWS_REGION }}"
+          PANGENOME_SITE_AWS_S3_BUCKET: "${{ secrets.PANGENOME_SITE_AWS_S3_BUCKET }}"
+          PANGENOME_SITE_AWS_CLOUDFRONT_DISTRIBUTION_ID: "${{ secrets.PANGENOME_SITE_AWS_CLOUDFRONT_DISTRIBUTION_ID }}"
+        run: |
+          missing=0
+          for name in PANGENOME_SITE_AWS_ROLE_ARN PANGENOME_SITE_AWS_REGION PANGENOME_SITE_AWS_S3_BUCKET \
+            PANGENOME_SITE_AWS_CLOUDFRONT_DISTRIBUTION_ID; do
+            if [[ -z "${!name}" ]]; then
+              echo "::error::the repository secret ${name} is not set"
+              missing=1
+            fi
+          done
+          exit "${missing}"
+
+      - name: "Check out"
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: "Install tools"
+        uses: jdx/mise-action@f5be966e4a917d54244728e6a5fdcd1d93a35e6c # v5.2.6
+        with:
+          version: "2026.10.17"
+
+      - name: "Install dependencies"
+        run: "bun install --frozen-lockfile"
+
+      - name: "Check"
+        run: "just check"
+
+      - name: "Build"
+        env:
+          VITE_DATA_URL: "https://data.pangenome.org"
+          VITE_PLAUSIBLE_DOMAIN: "pangenome.org"
+        run: "just build"
+
+      # The group starts waiting jobs in no fixed order, so a job whose commit is no longer the head of master ends
+      # here without a write, and an older build never replaces a newer one.
+      - name: "Check that the commit is the head of master"
+        id: "head"
+        run: |
+          head="$(git ls-remote "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}.git" "refs/heads/${GITHUB_REF_NAME}" | cut -f1)"
+          if [[ "${head}" == "${GITHUB_SHA}" ]]; then
+            echo "current=true" >>"${GITHUB_OUTPUT}"
+          else
+            echo "::notice::${GITHUB_REF_NAME} is at ${head}, not at ${GITHUB_SHA}: no deploy"
+            echo "current=false" >>"${GITHUB_OUTPUT}"
+          fi
+
+      - name: "Get AWS credentials"
+        if: "steps.head.outputs.current == 'true'"
+        uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd # v6.3.0
+        with:
+          role-to-assume: "${{ secrets.PANGENOME_SITE_AWS_ROLE_ARN }}"
+          aws-region: "${{ secrets.PANGENOME_SITE_AWS_REGION }}"
+          mask-aws-account-id: true
+
+      - name: "Publish"
+        if: "steps.head.outputs.current == 'true'"
+        env:
+          AWS_S3_BUCKET: "${{ secrets.PANGENOME_SITE_AWS_S3_BUCKET }}"
+          AWS_S3_PREFIX: "pangenome.org/"
+          AWS_CLOUDFRONT_DISTRIBUTION_ID: "${{ secrets.PANGENOME_SITE_AWS_CLOUDFRONT_DISTRIBUTION_ID }}"
+        run: "just publish"

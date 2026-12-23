@@ -41,7 +41,7 @@ dev/docker/run just check
 PANX_DATA=<data root> DEV_PUBLISH=8000,8001 dev/docker/run just serve
 ```
 
-`just serve` builds the app and serves it on http://127.0.0.1:8000, as the deployed site serves it. [docs/development.md](docs/development.md) describes the setup, the commands, and the manual checks; [docs/deployment.md](docs/deployment.md) describes the publish of the app and the switch to the new hosts.
+`just serve` builds the app and serves it on http://127.0.0.1:8000, as the deployed site serves it. [docs/development.md](docs/development.md) describes the setup, the commands, and the manual checks; [docs/deployment.md](docs/deployment.md) describes the publish of the app, its workflows, and their repository secrets.
 
 ## License
 

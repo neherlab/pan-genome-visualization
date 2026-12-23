@@ -57,7 +57,7 @@ The build takes the data root from `VITE_DATA_URL` and fails without it. `just d
 | `just schemas`     | write the JSON Schema files of `docs/schemas/` from the schemas of `packages/data-format`                                                 |
 | `just check`       | the format check, the lints, the type check, and the check that the JSON Schema files are current                                         |
 | `just fmt`         | format the TypeScript, the root files, the shell scripts, and the justfile                                                                |
-| `just publish`     | upload the build of `packages/app/dist/` to the app bucket; `--dry-run` lists the writes ([App publish](#app-publish))                     |
+| `just publish`     | upload the build to the app bucket and clear the CDN cache; `--dry-run` lists the writes ([App publish](#app-publish))                      |
 | `just tools-lock`  | write `.config/mise.lock` after a change of `.config/mise.toml`                                                                           |
 
 Examples:
@@ -136,11 +136,11 @@ PANX_DATA=https://data.pangenome.org dev/docker/run just verify-data --deep
 
 ## App publish
 
-`just publish` (`packages/app/scripts/publish.ts`) uploads the build of `packages/app/dist/` to the app bucket `AWS_S3_BUCKET` under the key prefix `AWS_S3_PREFIX`: the static folder first, then the images and fonts, then the pages, each file once, uncompressed, with its `Cache-Control`. The CI job `publish` runs it for the branches `release` and `master`. `--dry-run` lists the writes and sends no request, so it needs no AWS credentials. [deployment.md](deployment.md) describes the objects, the CI job, and the repository settings.
+`just publish` (`packages/app/scripts/publish.ts`) uploads the build of `packages/app/dist/` to the app bucket `AWS_S3_BUCKET` under the key prefix `AWS_S3_PREFIX`: the static folder first, each file only where its key is missing, then the images and fonts, then the pages, each file once, uncompressed, with the `Cache-Control` of its class; then it clears `--clear` (default `/*`) on the distribution `AWS_CLOUDFRONT_DISTRIBUTION_ID` and waits. The workflow `deploy.yml` runs it for `master`, and `previews.yml` for the other branches and the pull requests. `--dry-run` lists the writes and the clear and sends no request, so it needs no AWS credentials. [deployment.md](deployment.md) describes the objects, the workflows, and the repository secrets.
 
 ```bash
 VITE_DATA_URL=https://data.pangenome.org dev/docker/run just build
-AWS_S3_BUCKET=<app bucket> AWS_S3_PREFIX=pangenome.org/ dev/docker/run just publish --dry-run
+AWS_S3_BUCKET=<app bucket> AWS_S3_PREFIX=pangenome.org/ AWS_CLOUDFRONT_DISTRIBUTION_ID=<distribution> dev/docker/run just publish --dry-run
 ```
 
 ## Manual checks
