@@ -10,12 +10,12 @@ import { join, resolve, sep } from "node:path";
 
 import { headersOfPath, isDataKey } from "@panx/data-format";
 
-import { appCacheControl, isPagePath, SITE_CSP } from "./app-site";
+import { CACHE_CONTROL, cacheClass, isPagePath, SITE_CSP, viewerCacheControl } from "./app-site";
 import { answerRange } from "./range";
 
 export type Handler = (request: Request) => Promise<Response>;
 
-/** Return the handler of the app host for a build folder (`packages/app/dist`). */
+/** Return the handler of the app host for a build folder (`packages/app/dist`), with the headers that viewers get. */
 export function appHandler(dist: string): Handler {
   return async (request) => {
     if (!isReadMethod(request.method)) {
@@ -119,7 +119,7 @@ async function fileIn(folder: string, key: string): Promise<Bun.BunFile | undefi
 function appHeaders(file: string, blob: Bun.BunFile): Headers {
   return new Headers({
     "Content-Type": blob.type,
-    "Cache-Control": appCacheControl(file),
+    "Cache-Control": viewerCacheControl(CACHE_CONTROL[cacheClass(file)]),
     "Content-Length": String(blob.size),
     "Content-Security-Policy": SITE_CSP,
   });
